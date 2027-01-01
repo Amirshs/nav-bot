@@ -11,7 +11,7 @@ load_dotenv()
 # ================= BEÁLLÍTÁSOK =================
 LEADER_ROLE_ID = 1526771214104920089           # Vezetőségi rang ID (csak ők pontozhatnak és adhatnak Rank Up-ot)
 NOTIFY_CHANNEL_ID = 1587652368546140190        # Opcionális értesítő csatorna ID (0 = kikapcsolva)
-DATA_FILE = "nav_threads.json"
+DATA_FILE = os.getenv("DATA_FILE", "nav_threads.json")
 
 POINT_ACTIONS = {
     "akcio": ("Akcióparancsnokság", 4),
@@ -22,16 +22,16 @@ POINT_ACTIONS = {
 # Ranglétra sorrendben:
 # role_id: a Rank Up gombhoz használt Discord rang ID (ha 0, csak a naplóban léptet)
 RANKS = [
-    {"name": "Őrmester",        "role_id": 0, "next_points": 30,  "next_days": 0},
-    {"name": "Törzsőrmester",   "role_id": 0, "next_points": 40,  "next_days": 0},
-    {"name": "Főtörzsőrmester", "role_id": 0, "next_points": 60,  "next_days": 0},
-    {"name": "Zászlós",         "role_id": 0, "next_points": 70,  "next_days": 0},
-    {"name": "Törzszászlós",    "role_id": 0, "next_points": 80,  "next_days": 0},
-    {"name": "Főtörzszászlós",  "role_id": 0, "next_points": 55,  "next_days": 0},
-    {"name": "Hadnagy",         "role_id": 0, "next_points": 73,  "next_days": 22},
-    {"name": "Főhadnagy",       "role_id": 0, "next_points": 80,  "next_days": 26},
-    {"name": "Százados",        "role_id": 0, "next_points": 85,  "next_days": 30},
-    {"name": "Őrnagy",          "role_id": 0, "next_points": 120, "next_days": 35},
+    {"name": "Őrmester",        "role_id": 0, "next_points": 30,   "next_days": 0},
+    {"name": "Törzsőrmester",   "role_id": 0, "next_points": 40,   "next_days": 0},
+    {"name": "Főtörzsőrmester", "role_id": 0, "next_points": 60,   "next_days": 0},
+    {"name": "Zászlós",         "role_id": 0, "next_points": 70,   "next_days": 0},
+    {"name": "Törzszászlós",    "role_id": 0, "next_points": 80,   "next_days": 0},
+    {"name": "Főtörzszászlós",  "role_id": 0, "next_points": 55,   "next_days": 0},
+    {"name": "Hadnagy",         "role_id": 0, "next_points": 73,   "next_days": 22},
+    {"name": "Főhadnagy",       "role_id": 0, "next_points": 80,   "next_days": 26},
+    {"name": "Százados",        "role_id": 0, "next_points": 85,   "next_days": 30},
+    {"name": "Őrnagy",          "role_id": 0, "next_points": 120,  "next_days": 35},
     {"name": "Vezérőrnagy",     "role_id": 0, "next_points": None, "next_days": 0},
 ]
 # ===============================================
@@ -40,20 +40,38 @@ RANKS = [
 def load_data() -> dict:
     if not os.path.exists(DATA_FILE):
         return {}
-    with open(DATA_FILE, "r", encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, OSError):
+        return {}
 
 
 def save_data(data: dict) -> None:
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
+    parent = os.path.dirname(DATA_FILE)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_file = f"{DATA_FILE}.tmp"
+    with open(tmp_file, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_file, DATA_FILE)
 
 
-def is_leader(member: discord.Member) -> bool:
-    if member.guild_permissions.administrator:
+def is_leader(member: discord.Member | None) -> bool:
+    if not isinstance(member, discord.Member) or not LEADER_ROLE_ID:
+        return False
+    return any(r.id == LEADER_ROLE_ID for r in member.roles)
+
+
+async def require_leader(interaction: discord.Interaction) -> bool:
+    if is_leader(interaction.user if isinstance(interaction.user, discord.Member) else None):
         return True
-    if LEADER_ROLE_ID and any(r.id == LEADER_ROLE_ID for r in member.roles):
-        return True
+    msg = "❌ Ezt csak a vezetőségi ranggal rendelkező tagok használhatják."
+    if interaction.response.is_done():
+        await interaction.followup.send(msg, ephemeral=True)
+    else:
+        await interaction.response.send_message(msg, ephemeral=True)
     return False
 
 
@@ -63,6 +81,8 @@ def get_days_on_rank(entry: dict) -> int:
         return 0
     try:
         dt = datetime.fromisoformat(ts)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
         return max(0, (datetime.now(timezone.utc) - dt).days)
     except ValueError:
         return 0
@@ -140,6 +160,45 @@ def find_owner_entry(data: dict, thread_id: int):
     return None, None
 
 
+async def notify_rankup_ready(interaction: discord.Interaction, uid: str, entry: dict, total: int):
+    idx = max(0, min(entry.get("rank_index", 0), len(RANKS) - 1))
+    if idx + 1 >= len(RANKS):
+        return
+    next_name = RANKS[idx + 1]["name"]
+    channel = interaction.channel
+    if channel:
+        await channel.send(
+            f"🎉 <@{uid}> – **Elegendő pontszám a Rank Up-hoz!** Következő rang: **{next_name}**"
+        )
+    if NOTIFY_CHANNEL_ID and interaction.guild:
+        notify_ch = interaction.guild.get_channel(NOTIFY_CHANNEL_ID)
+        if notify_ch and isinstance(notify_ch, (discord.TextChannel, discord.Thread)):
+            mention = channel.mention if channel else ""
+            await notify_ch.send(
+                f"📢 <@{uid}> készen áll a Rank Up-ra (**{next_name}**, {total} pont) – {mention}"
+            )
+
+
+async def refresh_summary_message(interaction: discord.Interaction, uid: str, entry: dict, summary_message_id: int | None = None):
+    channel = interaction.channel
+    if not channel:
+        return
+    target_id = summary_message_id or entry.get("summary_message_id")
+    if target_id:
+        try:
+            msg = await channel.fetch_message(int(target_id))
+            await msg.edit(embed=build_entry_embed(int(uid), entry), view=LeaderPointsView())
+            return
+        except Exception:
+            pass
+    if isinstance(channel, discord.Thread):
+        async for msg in channel.history(limit=25):
+            if msg.author == interaction.client.user and msg.embeds and msg.components:
+                entry["summary_message_id"] = msg.id
+                await msg.edit(embed=build_entry_embed(int(uid), entry), view=LeaderPointsView())
+                break
+
+
 class CustomPointsModal(discord.ui.Modal, title="Egyéb pontszám hozzáadása"):
     points_input = discord.ui.TextInput(
         label="Pontszám (pl. 5 vagy -2)",
@@ -155,11 +214,14 @@ class CustomPointsModal(discord.ui.Modal, title="Egyéb pontszám hozzáadása")
         max_length=150,
     )
 
-    def __init__(self, target_message: discord.Message):
+    def __init__(self, target_message_id: int):
         super().__init__()
-        self.target_message = target_message
+        self.target_message_id = target_message_id
 
     async def on_submit(self, interaction: discord.Interaction):
+        if not await require_leader(interaction):
+            return
+
         try:
             pts = int(self.points_input.value.strip())
         except ValueError:
@@ -171,6 +233,10 @@ class CustomPointsModal(discord.ui.Modal, title="Egyéb pontszám hozzáadása")
 
         if pts == 0:
             await interaction.response.send_message("A `0` pont nem módosít az álláson.", ephemeral=True)
+            return
+
+        if not interaction.channel:
+            await interaction.response.send_message("Csatorna nem érhető el.", ephemeral=True)
             return
 
         data = load_data()
@@ -186,7 +252,7 @@ class CustomPointsModal(discord.ui.Modal, title="Egyéb pontszám hozzáadása")
             f"**{sign} pont** – Egyéb: *{reason}* *(vezető: {interaction.user.display_name})*"
         )
 
-        ready, total, req_pts, days, req_days = check_rankup_ready(entry)
+        ready, total, _, _, _ = check_rankup_ready(entry)
         rankup_triggered = False
         if ready and not entry.get("notified", False):
             entry["notified"] = True
@@ -195,20 +261,11 @@ class CustomPointsModal(discord.ui.Modal, title="Egyéb pontszám hozzáadása")
             entry["notified"] = False
 
         save_data(data)
-        await self.target_message.edit(embed=build_entry_embed(int(uid), entry), view=LeaderPointsView())
+        await refresh_summary_message(interaction, uid, entry, self.target_message_id)
         await interaction.response.send_message(f"Rögzítve: **{sign} pont** – *{reason}*.", ephemeral=True)
 
         if rankup_triggered:
-            next_name = RANKS[entry["rank_index"] + 1]["name"]
-            await interaction.channel.send(
-                f"🎉 <@{uid}> – **Elegendő pontszám a Rank Up-hoz!** Következő rang: **{next_name}**"
-            )
-            if NOTIFY_CHANNEL_ID:
-                notify_ch = interaction.guild.get_channel(NOTIFY_CHANNEL_ID)
-                if notify_ch:
-                    await notify_ch.send(
-                        f"📢 <@{uid}> készen áll a Rank Up-ra (**{next_name}**, {total} pont) – {interaction.channel.mention}"
-                    )
+            await notify_rankup_ready(interaction, uid, entry, total)
 
 
 class LeaderPointsView(discord.ui.View):
@@ -216,8 +273,11 @@ class LeaderPointsView(discord.ui.View):
         super().__init__(timeout=None)
 
     async def apply_action(self, interaction: discord.Interaction, action_key: str):
-        if not isinstance(interaction.user, discord.Member) or not is_leader(interaction.user):
-            await interaction.response.send_message("Ezt csak a vezetőség használhatja.", ephemeral=True)
+        if not await require_leader(interaction):
+            return
+
+        if not interaction.channel:
+            await interaction.response.send_message("Csatorna nem érhető el.", ephemeral=True)
             return
 
         data = load_data()
@@ -229,30 +289,24 @@ class LeaderPointsView(discord.ui.View):
         label, pts = POINT_ACTIONS[action_key]
         entry["points"] = entry.get("points", 0) + pts
         entry.setdefault("history", []).append(
-            f"**+{pts} pont** – {label} *(jóváhagyta: {interaction.user.display_name})*"
+            f"**+{pts} pont** – {label} *(vezető: {interaction.user.display_name})*"
         )
 
-        ready, total, req_pts, days, req_days = check_rankup_ready(entry)
+        ready, total, _, _, _ = check_rankup_ready(entry)
         rankup_triggered = False
         if ready and not entry.get("notified", False):
             entry["notified"] = True
             rankup_triggered = True
 
         save_data(data)
-        await interaction.message.edit(embed=build_entry_embed(int(uid), entry), view=self)
+        if interaction.message:
+            await interaction.message.edit(embed=build_entry_embed(int(uid), entry), view=self)
+        else:
+            await refresh_summary_message(interaction, uid, entry)
         await interaction.response.send_message(f"Rögzítve: **+{pts} pont** ({label}).", ephemeral=True)
 
         if rankup_triggered:
-            next_name = RANKS[entry["rank_index"] + 1]["name"]
-            await interaction.channel.send(
-                f"🎉 <@{uid}> – **Elegendő pontszám a Rank Up-hoz!** Következő rang: **{next_name}**"
-            )
-            if NOTIFY_CHANNEL_ID:
-                notify_ch = interaction.guild.get_channel(NOTIFY_CHANNEL_ID)
-                if notify_ch:
-                    await notify_ch.send(
-                        f"📢 <@{uid}> készen áll a Rank Up-ra (**{next_name}**, {total} pont) – {interaction.channel.mention}"
-                    )
+            await notify_rankup_ready(interaction, uid, entry, total)
 
     @discord.ui.button(label="+4 Akcióparancsnokság", style=discord.ButtonStyle.primary, custom_id="nav_th_akcio", row=0)
     async def btn_akcio(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -268,8 +322,11 @@ class LeaderPointsView(discord.ui.View):
 
     @discord.ui.button(label="Rank Up", style=discord.ButtonStyle.success, emoji="⬆️", custom_id="nav_th_rankup", row=1)
     async def btn_rankup(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not isinstance(interaction.user, discord.Member) or not is_leader(interaction.user):
-            await interaction.response.send_message("Ezt csak a vezetőség használhatja.", ephemeral=True)
+        if not await require_leader(interaction):
+            return
+
+        if not interaction.channel:
+            await interaction.response.send_message("Csatorna nem érhető el.", ephemeral=True)
             return
 
         data = load_data()
@@ -285,9 +342,9 @@ class LeaderPointsView(discord.ui.View):
 
         old_rank = RANKS[idx]
         new_rank = RANKS[idx + 1]
-        member = interaction.guild.get_member(int(uid))
+        member = interaction.guild.get_member(int(uid)) if interaction.guild else None
 
-        if member:
+        if member and interaction.guild:
             try:
                 if old_rank["role_id"]:
                     old_role = interaction.guild.get_role(old_rank["role_id"])
@@ -309,26 +366,33 @@ class LeaderPointsView(discord.ui.View):
         entry["notified"] = False
         entry["last_rankup"] = datetime.now(timezone.utc).isoformat()
         entry.setdefault("history", []).append(
-            f"⬆️ **Rank Up:** {old_rank['name']} → **{new_rank['name']}** *(pontok nullázva, jóváhagyta: {interaction.user.display_name})*"
+            f"⬆️ **Rank Up:** {old_rank['name']} → **{new_rank['name']}** *(pontok nullázva, vezető: {interaction.user.display_name})*"
         )
         save_data(data)
 
-        await interaction.message.edit(embed=build_entry_embed(int(uid), entry), view=self)
+        if interaction.message:
+            await interaction.message.edit(embed=build_entry_embed(int(uid), entry), view=self)
+        else:
+            await refresh_summary_message(interaction, uid, entry)
+
         await interaction.response.send_message(
             f"Sikeres Rank Up! <@{uid}> új rangja: **{new_rank['name']}**. Pontok lenullázva."
         )
 
     @discord.ui.button(label="Egyéb pontszám", style=discord.ButtonStyle.secondary, emoji="✏️", custom_id="nav_th_custom", row=1)
     async def btn_custom(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not isinstance(interaction.user, discord.Member) or not is_leader(interaction.user):
-            await interaction.response.send_message("Ezt csak a vezetőség használhatja.", ephemeral=True)
+        if not await require_leader(interaction):
             return
-        await interaction.response.send_modal(CustomPointsModal(interaction.message))
+        msg_id = interaction.message.id if interaction.message else 0
+        await interaction.response.send_modal(CustomPointsModal(msg_id))
 
     @discord.ui.button(label="Reset", style=discord.ButtonStyle.secondary, custom_id="nav_th_reset", row=1)
     async def btn_reset(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not isinstance(interaction.user, discord.Member) or not is_leader(interaction.user):
-            await interaction.response.send_message("Ezt csak a vezetőség használhatja.", ephemeral=True)
+        if not await require_leader(interaction):
+            return
+
+        if not interaction.channel:
+            await interaction.response.send_message("Csatorna nem érhető el.", ephemeral=True)
             return
 
         data = load_data()
@@ -344,7 +408,11 @@ class LeaderPointsView(discord.ui.View):
         )
         save_data(data)
 
-        await interaction.message.edit(embed=build_entry_embed(int(uid), entry), view=self)
+        if interaction.message:
+            await interaction.message.edit(embed=build_entry_embed(int(uid), entry), view=self)
+        else:
+            await refresh_summary_message(interaction, uid, entry)
+
         await interaction.response.send_message("Pontszám lenullázva.", ephemeral=True)
 
 
@@ -379,7 +447,7 @@ class RankSelect(discord.ui.Select):
         uid = str(interaction.user.id)
 
         existing_id = data.get(uid, {}).get("thread_id")
-        if existing_id:
+        if existing_id and guild:
             existing = guild.get_thread(existing_id)
             if existing and not existing.archived:
                 await interaction.response.send_message(
@@ -387,7 +455,8 @@ class RankSelect(discord.ui.Select):
                 )
                 return
 
-        thread_name = f"Napló – {interaction.user.display_name}"[:95]
+        display_name = interaction.user.display_name if isinstance(interaction.user, discord.Member) else interaction.user.name
+        thread_name = f"Napló – {display_name}"[:95]
         thread = await source_channel.create_thread(
             name=thread_name,
             type=discord.ChannelType.public_thread,
@@ -414,15 +483,16 @@ class RankSelect(discord.ui.Select):
                 f"📌 **Kezdő rang beállítva:** **{RANKS[chosen_idx]['name']}**"
             )
 
-        data[uid] = entry
-        save_data(data)
-
         embed = build_entry_embed(interaction.user.id, entry)
-        await thread.send(
+        summary_msg = await thread.send(
             content=f"{interaction.user.mention} – ide írd be a szerep elvállalását, a vezetőség lent pontoz és adja a Rank Up-ot.",
             embed=embed,
             view=LeaderPointsView(),
         )
+        entry["summary_message_id"] = summary_msg.id
+        data[uid] = entry
+        save_data(data)
+
         await interaction.response.edit_message(
             content=f"✅ Kiválasztva: **{RANKS[chosen_idx]['name']}**. Létrejött a saját részed: {thread.mention}",
             view=None,
@@ -439,7 +509,7 @@ class OpenThreadView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="Pontgyűjtő látrehozása", style=discord.ButtonStyle.green, emoji="🧵", custom_id="nav_open_thread")
+    @discord.ui.button(label="Pontgyűjtő létrehozása", style=discord.ButtonStyle.green, emoji="🧵", custom_id="nav_open_thread")
     async def open_thread(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not isinstance(interaction.channel, discord.TextChannel):
             await interaction.response.send_message("Ezt csak szöveges szobában használhatod.", ephemeral=True)
@@ -482,6 +552,10 @@ bot = NavThreadBot()
 @bot.tree.command(name="setup", description="Kihelyezi a szálnyitó panelt (Admin)")
 @app_commands.checks.has_permissions(administrator=True)
 async def setup(interaction: discord.Interaction):
+    if not isinstance(interaction.channel, (discord.TextChannel, discord.Thread)):
+        await interaction.response.send_message("Csak szöveges csatornában használható.", ephemeral=True)
+        return
+
     embed = discord.Embed(
         title="🏢 NAV – Közös Szerepnapló & Ranglétra",
         description=(
@@ -499,8 +573,7 @@ async def setup(interaction: discord.Interaction):
 
 @bot.tree.command(name="rang_szinkron", description="Átállítja egy tag naplójában a rangot a megadott indexre (Vezetőség)")
 async def rang_szinkron(interaction: discord.Interaction, tag: discord.Member, sorszam: int):
-    if not isinstance(interaction.user, discord.Member) or not is_leader(interaction.user):
-        await interaction.response.send_message("Ezt csak a vezetőség használhatja.", ephemeral=True)
+    if not await require_leader(interaction):
         return
 
     if sorszam < 1 or sorszam > len(RANKS):
@@ -523,12 +596,24 @@ async def rang_szinkron(interaction: discord.Interaction, tag: discord.Member, s
     save_data(data)
 
     thread_id = entry.get("thread_id")
-    thread = interaction.guild.get_thread(thread_id) if thread_id else None
+    thread = interaction.guild.get_thread(thread_id) if (interaction.guild and thread_id) else None
     if thread:
-        async for msg in thread.history(limit=25):
-            if msg.author == bot.user and msg.embeds and msg.components:
+        summary_id = entry.get("summary_message_id")
+        updated = False
+        if summary_id:
+            try:
+                msg = await thread.fetch_message(int(summary_id))
                 await msg.edit(embed=build_entry_embed(tag.id, entry), view=LeaderPointsView())
-                break
+                updated = True
+            except Exception:
+                updated = False
+        if not updated:
+            async for msg in thread.history(limit=25):
+                if msg.author == bot.user and msg.embeds and msg.components:
+                    entry["summary_message_id"] = msg.id
+                    save_data(data)
+                    await msg.edit(embed=build_entry_embed(tag.id, entry), view=LeaderPointsView())
+                    break
 
     await interaction.response.send_message(f"{tag.mention} új rangja a naplóban: **{RANKS[new_idx]['name']}**.", ephemeral=True)
 
